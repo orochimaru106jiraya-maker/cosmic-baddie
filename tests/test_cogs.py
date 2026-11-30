@@ -1,0 +1,236 @@
+import tempfile
+import unittest
+from datetime import timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from zoneinfo import ZoneInfo
+
+import discord
+from discord import app_commands
+
+from bot import CosmicBot
+from cogs.automation import Automation, set_log_channel
+from cogs.autoroles import is_staff_role, safe_default_role
+from cogs.dashboard import DashboardView
+from cogs.embeds import render
+from cogs.moderation import purge_messages
+from cogs.permissions import permission_difference, permission_lines, select_permissions
+from cogs.roles import color_hex, role_name
+from cogs.tickets import Tickets, access
+from database.manager import Database
+from utils.audit import publish
+from utils.checks import UserError, has_scope
+
+
+class CogTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.db = Database(Path(self.directory.name) / "test.db")
+        await self.db.__aenter__()
+        self.addCleanup(self.directory.cleanup)
+        self.addAsyncCleanup(self.db.__aexit__)
+
+    async def test_hybrid_registration_and_persistent_ticket_views(self):
+        settings = SimpleNamespace(prefix="!", timezone=ZoneInfo("Asia/Kolkata"))
+        async with CosmicBot(settings, self.db) as bot:
+            await bot.load_cogs()
+            self.assertEqual(len(bot.cogs), 9)
+            prefix = {command.qualified_name for command in bot.walk_commands()}
+            slash = {
+                command.qualified_name
+                for command in bot.tree.walk_commands()
+                if not isinstance(command, app_commands.Group)
+            }
+            self.assertEqual(len(slash), 65)
+            self.assertEqual(
+                prefix - slash,
+                {
+                    "help",
+                    "purge",
+                    "autorole",
+                    "automation",
+                    "role",
+                    "ticket",
+                    "embed",
+                    "permissions",
+                    "staff",
+                },
+            )
+            self.assertEqual(
+                slash - prefix, {"purge all", "autorole status", "automation status"}
+            )
+            self.assertEqual(len(bot.persistent_views), 2)
+            ids = {
+                item.custom_id
+                for view in bot.persistent_views
+                for item in view.children
+            }
+            self.assertIn("cosmic:ticket:reopen", ids)
+            self.assertIn("cosmic:ticket:new:complaint", ids)
+            payload = [command.to_dict(bot.tree) for command in bot.tree.get_commands()]
+            self.assertTrue(all(command["description"] for command in payload))
+
+    async def test_purge_bulk_and_single_delete_for_old_messages(self):
+        now = discord.utils.utcnow()
+
+        def message(age_days):
+            return SimpleNamespace(
+                id=discord.utils.time_snowflake(now - timedelta(days=age_days)),
+                delete=AsyncMock(),
+            )
+
+        recent = [message(1), message(2)]
+        old = message(20)
+        skip = message(21)
+
+        async def history(**_):
+            for item in (*recent, old, skip):
+                yield item
+
+        channel = SimpleNamespace(id=77, history=history, delete_messages=AsyncMock())
+        self.assertEqual(
+            await purge_messages(channel, 4, None, lambda msg: msg is not skip),
+            (3, 3, False),
+        )
+        channel.delete_messages.assert_awaited_once_with(recent)
+        old.delete.assert_awaited_once()
+        for item in [*recent, skip]:
+            item.delete.assert_not_called()
+
+    async def test_staff_scopes_are_per_guild_and_require_matching_role(self):
+        guild = SimpleNamespace(id=12)
+        role = SimpleNamespace(id=55)
+        member = SimpleNamespace(
+            guild=guild, guild_permissions=discord.Permissions.none(), roles=[role]
+        )
+        self.assertTrue(await has_scope(self.db, member, "roles"))
+        await self.db.execute("INSERT INTO guild_settings VALUES (12,1)")
+        await self.db.execute("INSERT INTO staff_configuration VALUES (13,55,'roles')")
+        self.assertFalse(await has_scope(self.db, member, "roles"))
+        await self.db.execute(
+            "INSERT INTO staff_configuration VALUES (12,55,'roles,embeds')"
+        )
+        self.assertTrue(await has_scope(self.db, member, "roles"))
+        self.assertFalse(await has_scope(self.db, member, "moderation"))
+
+    async def test_auto_roles_reject_privileged_and_old_ticket_staff_roles(self):
+        role = SimpleNamespace(
+            is_default=lambda: False,
+            managed=False,
+            permissions=discord.Permissions(send_messages=True),
+        )
+        self.assertTrue(safe_default_role(role))
+        role.permissions.manage_webhooks = True
+        self.assertFalse(safe_default_role(role))
+        await self.db.execute(
+            "INSERT INTO tickets (guild_id,channel_id,opener_id,kind,staff_role_id,status) VALUES (1,2,3,'general',4,'closed')",
+        )
+        self.assertIsNotNone(await is_staff_role(self.db, 1, 4))
+        self.assertIsNone(await is_staff_role(self.db, 2, 4))
+
+    async def test_ticket_access_change_preserves_unrelated_overrides(self):
+        await self.db.execute(
+            "INSERT INTO tickets (guild_id,channel_id,opener_id,kind,staff_role_id,status) VALUES (1,2,3,'general',4,'open')",
+        )
+        row = await self.db.fetchone("SELECT * FROM tickets")
+        member = discord.Object(id=3, type=discord.Member)
+        role = discord.Object(id=4, type=discord.Role)
+        opener = access(True)
+        opener.add_reactions = False
+        staff = access(True)
+        guild = SimpleNamespace(id=1, get_member=lambda _: None)
+        guild.me = SimpleNamespace(guild=guild, id=10)
+        actor = SimpleNamespace(id=3)
+        channel = SimpleNamespace(
+            id=2,
+            overwrites={member: opener, role: staff},
+            permissions_for=lambda _: discord.Permissions.all(),
+            edit=AsyncMock(),
+        )
+        cog = Tickets(SimpleNamespace(db=self.db))
+        await cog.set_status(guild, actor, channel, row, False, "Resolved")
+        overrides = channel.edit.call_args.kwargs["overwrites"]
+        self.assertFalse(overrides[member].send_messages)
+        self.assertFalse(overrides[member].add_reactions)
+        self.assertTrue(overrides[role].send_messages)
+        self.assertTrue(opener.send_messages)
+        self.assertEqual(
+            (await self.db.fetchone("SELECT status FROM tickets"))[0], "closed"
+        )
+        self.assertEqual(
+            (await self.db.fetchone("SELECT action FROM ticket_events"))[0], "close"
+        )
+
+    async def test_automation_routing_and_pause(self):
+        guild = SimpleNamespace(id=13)
+        guild.me = SimpleNamespace(guild=guild, id=5)
+        actor = SimpleNamespace(id=6)
+        channel = Mock(spec=discord.TextChannel)
+        channel.id = 99
+        channel.guild = guild
+        channel.permissions_for.return_value = discord.Permissions.all()
+        channel.send = AsyncMock()
+        guild.get_channel = lambda _: channel
+        await set_log_channel(self.db, guild, actor, "messages", channel)
+        await publish(self.db, guild, "messages", "Edited", "Message ID 100")
+        channel.send.assert_awaited_once()
+        cog = Automation(SimpleNamespace(db=self.db))
+        await cog.set_state(guild, actor, False)
+        await publish(self.db, guild, "messages", "Edited", "Message ID 101")
+        self.assertEqual(channel.send.await_count, 1)
+        self.assertIn("Paused", await cog.status_text(guild.id))
+
+    async def test_dashboard_views_have_independent_navigation(self):
+        first = DashboardView(None, 10, 20)
+        second = DashboardView(None, 10, 21)
+        first.set_page("Logging")
+        self.assertFalse(first.back.disabled)
+        self.assertFalse(first.log_channel.disabled)
+        self.assertTrue(second.back.disabled)
+        self.assertTrue(second.log_channel.disabled)
+        self.assertTrue(any(option.default for option in first.section.options))
+        self.assertFalse(any(option.default for option in second.section.options))
+
+
+class ValidationTests(unittest.TestCase):
+    def test_role_definition_and_permission_comparison(self):
+        self.assertEqual(color_hex("#8b5CF6"), 0x8B5CF6)
+        self.assertEqual(role_name(" Helper "), "Helper")
+        with self.assertRaises(UserError):
+            role_name("@everyone")
+        first = select_permissions("manage_roles, send_messages")
+        second = select_permissions("send_messages, kick_members")
+        left, right = permission_difference(first, second)
+        self.assertTrue(left.manage_roles and right.kick_members)
+        self.assertFalse(left.send_messages or right.send_messages)
+        self.assertIn("⚠️ Manage Roles", permission_lines(first))
+        with self.assertRaises(UserError):
+            select_permissions("not_a_discord_permission")
+
+    def test_embed_payload_and_limits(self):
+        embed = render(
+            {
+                "title": "Status",
+                "description": "Ready",
+                "timestamp": "2026-11-30T10:30:00+05:30",
+                "fields": [{"name": "First", "value": "Yes", "inline": True}],
+                "author": {"name": "Staff", "icon_url": "https://example.com/icon.png"},
+                "thumbnail": "https://example.com/small.png",
+                "image": "https://example.com/large.png",
+            }
+        )
+        self.assertEqual(embed.footer.text, "Cosmic ki baddie")
+        self.assertTrue(embed.fields[0].inline)
+        self.assertIsNotNone(embed.timestamp)
+        for data in (
+            {"title": "Invalid", "image": "file:///etc/passwd"},
+            {"title": "Invalid", "timestamp": "2026-11-30T10:30:00"},
+            {
+                "title": "x" * 256,
+                "description": "x" * 4096,
+                "footer": {"text": "x" * 2048},
+            },
+        ):
+            with self.subTest(data=tuple(data)), self.assertRaises(UserError):
+                render(data)
