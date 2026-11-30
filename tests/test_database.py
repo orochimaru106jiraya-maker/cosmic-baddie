@@ -32,7 +32,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             await db.execute(
                 "INSERT INTO warnings (guild_id,user_id,moderator_id,reason) VALUES (5,6,7,'keep')"
             )
-        migration = self.directory / "002_invalid.sql"
+        migration = self.directory / f"{len(MIGRATIONS) + 1:03d}_invalid.sql"
         migration.write_text(
             "CREATE TABLE should_rollback (id INTEGER);\nINSERT INTO unknown_table VALUES (1);\n"
         )
@@ -50,6 +50,21 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(
                 (await db.fetchone("SELECT reason FROM warnings"))[0], "keep"
+            )
+
+    async def test_ticket_intake_migration_preserves_existing_ticket(self):
+        with patch("database.manager.MIGRATIONS", MIGRATIONS[:1]):
+            async with Database(self.path) as db:
+                await db.execute(
+                    "INSERT INTO tickets (guild_id,channel_id,opener_id,kind,staff_role_id,status) VALUES (1,2,3,'general',4,'open')"
+                )
+        async with Database(self.path, require_existing=True) as db:
+            row = await db.fetchone(
+                "SELECT opener_id, status, subject, intake_details FROM tickets WHERE channel_id=2"
+            )
+            self.assertEqual(tuple(row), (3, "open", None, None))
+            await db.execute(
+                "INSERT INTO ticket_forms VALUES (1, 'general', 'What happened?')"
             )
 
     async def test_failed_first_migration_leaves_no_half_initialized_database(self):

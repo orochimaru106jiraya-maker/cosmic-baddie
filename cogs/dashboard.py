@@ -191,7 +191,12 @@ class Dashboard(commands.Cog):
                 )
             )[0]
             name = f"<#{configured[0]}>" if configured else "Unconfigured"
-            description = f"**Default category** {name}\n**Open tickets** {opened}\n\nUse `/ticket settings` to review categories and staff roles."
+            description = (
+                f"**Default category** {name}\n**Open tickets** {opened}\n\n"
+                "Use `/ticket setup` and `/ticket category` to route requests.\n"
+                "Use `/ticket form` to set a category's intake question.\n"
+                "Use `/ticket panel` to post the support dropdown."
+            )
         elif section == "Embeds":
             count = (
                 await db.fetchone(

@@ -42,8 +42,11 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
                 for command in bot.tree.walk_commands()
                 if not isinstance(command, app_commands.Group)
             }
-            self.assertEqual(len(slash), 67)
-            self.assertTrue({"ticket rename", "ticket controls"} <= slash & prefix)
+            self.assertEqual(len(slash), 69)
+            self.assertTrue(
+                {"ticket rename", "ticket controls", "ticket form", "ticket info"}
+                <= slash & prefix
+            )
             self.assertEqual(
                 prefix - slash,
                 {
@@ -61,7 +64,7 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 slash - prefix, {"purge all", "autorole status", "automation status"}
             )
-            self.assertEqual(len(bot.persistent_views), 2)
+            self.assertEqual(len(bot.persistent_views), 3)
             ids = {
                 item.custom_id
                 for view in bot.persistent_views
@@ -70,6 +73,8 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("cosmic:ticket:close", ids)
             self.assertIn("cosmic:ticket:reopen", ids)
             self.assertIn("cosmic:ticket:new:complaint", ids)
+            self.assertIn("cosmic:ticket:panel:kind", ids)
+            self.assertIn("cosmic:ticket:transcript", ids)
             payload = [command.to_dict(bot.tree) for command in bot.tree.get_commands()]
             self.assertTrue(all(command["description"] for command in payload))
 
@@ -242,6 +247,44 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
             "open",
         )
 
+    async def test_support_panel_opens_custom_intake_and_keeps_answers_in_ticket(self):
+        cog, ctx, _ = self.ticket_context()
+        await self.db.execute(
+            "INSERT INTO ticket_settings (guild_id, kind, category_id, staff_role_id) VALUES (1, '', 5, 4)"
+        )
+        ctx.author.guild_permissions.administrator = True
+        await Tickets.form.callback(cog, ctx, "general", prompt="What did you try?")
+        await Tickets.post_panel.callback(
+            cog, ctx, ctx.channel, title="Community Support"
+        )
+        panel = ctx.channel.send.await_args
+        self.assertEqual(panel.kwargs["embed"].title, "Community Support")
+        select = panel.kwargs["view"].children[0]
+        self.assertEqual(select.options[0].value, "general")
+        select._values = ["general"]
+        interaction = SimpleNamespace(
+            guild=ctx.guild,
+            user=ctx.author,
+            channel=ctx.channel,
+            response=SimpleNamespace(
+                send_modal=AsyncMock(), defer=AsyncMock(), is_done=lambda: True
+            ),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        await select.callback(interaction)
+        form = interaction.response.send_modal.await_args.args[0]
+        self.assertEqual(form.to_components()[1]["label"], "What did you try?")
+        ctx.guild.create_text_channel.assert_not_awaited()
+        form.subject._value = "Help with a role"
+        form.details._value = "I tried the role menu."
+        await form.on_submit(interaction)
+        row = await self.db.fetchone("SELECT subject, intake_details FROM tickets")
+        self.assertEqual(tuple(row), ("Help with a role", "I tried the role menu."))
+        self.assertIn("I tried the role menu.", ctx.channel.send.await_args.args[0])
+        self.assertNotIn(
+            "I tried the role menu.", interaction.followup.send.await_args.args[0]
+        )
+
     async def test_reposted_close_button_closes_an_existing_ticket(self):
         cog, ctx, _ = self.ticket_context()
         await self.db.execute(
@@ -254,10 +297,21 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
             guild=ctx.guild,
             user=ctx.author,
             channel=ctx.channel,
-            response=SimpleNamespace(defer=AsyncMock(), is_done=lambda: True),
+            response=SimpleNamespace(
+                send_modal=AsyncMock(), defer=AsyncMock(), is_done=lambda: True
+            ),
             followup=SimpleNamespace(send=AsyncMock()),
         )
         await close.callback(interaction)
+        self.assertEqual(
+            (await self.db.fetchone("SELECT status FROM tickets WHERE channel_id=2"))[
+                0
+            ],
+            "open",
+        )
+        modal = interaction.response.send_modal.await_args.args[0]
+        modal.reason._value = "Resolved"
+        await modal.on_submit(interaction)
         self.assertIn("Ticket closed", interaction.followup.send.await_args.args[0])
         self.assertEqual(
             (await self.db.fetchone("SELECT status FROM tickets WHERE channel_id=2"))[
@@ -266,6 +320,37 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
             "closed",
         )
         ctx.author.send.assert_awaited_once()
+
+    async def test_ticket_transcript_button_sends_a_private_attachment(self):
+        cog, ctx, _ = self.ticket_context()
+        await self.db.execute(
+            "INSERT INTO tickets (guild_id,channel_id,opener_id,kind,staff_role_id,status) VALUES (1,2,3,'general',4,'open')"
+        )
+
+        async def history(**_):
+            for item in ():
+                yield item
+
+        ctx.channel.history = history
+        interaction = SimpleNamespace(
+            guild=ctx.guild,
+            user=ctx.author,
+            channel=ctx.channel,
+            response=SimpleNamespace(defer=AsyncMock(), is_done=lambda: True),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        button = next(
+            item for item in cog.controls.children if item.label == "Transcript"
+        )
+        await button.callback(interaction)
+        reply = interaction.followup.send.await_args
+        self.assertTrue(reply.kwargs["ephemeral"])
+        self.assertEqual(reply.kwargs["file"].filename, "ticket-1.txt")
+        ctx.channel.send.assert_not_awaited()
+        self.assertEqual(
+            (await self.db.fetchone("SELECT action FROM ticket_events"))[0],
+            "transcript",
+        )
 
     async def test_ticket_rename_checks_staff_and_records_change(self):
         cog, ctx, role = self.ticket_context()

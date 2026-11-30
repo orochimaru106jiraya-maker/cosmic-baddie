@@ -60,7 +60,7 @@ Use the same command names with `!` for prefix commands. Quote prefix arguments 
 | Moderation | `/ban`, `/unban`, `/kick`, `/timeout`, `/untimeout`, `/warn`, `/warnings`, `/clearwarnings`, `/lock`, `/unlock`, `/slowmode` |
 | Purge | `/purge all`, `/purge user`, `/purge bots`, `/purge links`, `/purge embeds`, `/purge attachments`. Use `!purge <amount>` for the unfiltered prefix version. |
 | Auto roles | `/autorole set`, `/autorole remove`, `/autorole list`, `/autorole toggle`, `/autorole status` |
-| Tickets | `/ticket setup`, `/ticket category`, `/ticket panel`, `/ticket create`, `/ticket close`, `/ticket controls`, `/ticket rename`, `/ticket add`, `/ticket remove`, `/ticket claim`, `/ticket reopen`, `/ticket transcript`, `/ticket settings` |
+| Tickets | `/ticket setup`, `/ticket category`, `/ticket form`, `/ticket panel`, `/ticket create`, `/ticket info`, `/ticket close`, `/ticket controls`, `/ticket rename`, `/ticket add`, `/ticket remove`, `/ticket claim`, `/ticket reopen`, `/ticket transcript`, `/ticket settings` |
 | Embeds | `/embed create`, `/embed edit`, `/embed send`, `/embed preview` |
 | Roles | `/role create`, `/role delete`, `/role add`, `/role remove`, `/role rename`, `/role color`, `/role info`, `/role list`, `/role position` |
 | Permissions | `/permissions view`, `/permissions edit`, `/permissions preset`, `/permissions presets`, `/permissions apply`, `/permissions compare`, `/permissions dangerous` |
@@ -68,13 +68,19 @@ Use the same command names with `!` for prefix commands. Quote prefix arguments 
 | Staff | `/staff setup`, `/staff add`, `/staff remove`, `/staff list`, `/staff permissions`, `/staff history` |
 | Dashboard | `/dashboard` |
 
-The unqualified prefix commands `!autorole` and `!automation` display status. For a new server, use `/automation setup` to route each event category to a staff-only channel, `/autorole set` and `/autorole toggle` to configure default roles, and `/ticket setup` followed by `/ticket panel` to post the four ticket options.
+The unqualified prefix commands `!autorole` and `!automation` display status. For a new server, use `/automation setup` to route each event category to a staff-only channel, and `/autorole set` and `/autorole toggle` to configure default roles.
 
 Purge scans up to 100 messages immediately before the request. It uses bulk deletes for eligible messages and individual deletes for older ones. Channel locking saves and restores the `@everyone` Send Messages override. Existing role and member overrides and Discord Administrator can still allow some users to send.
 
-Tickets use the configured staff role and explicit per-channel access. Closing freezes sending for the opener and guests and keeps the conversation available for review. The bot posts a close notice and attempts a DM. A transcript exports the latest 2,000 messages or 7 MiB, whichever comes first. Direct changes to Discord ticket permissions should be made with care, as they affect who can view the conversation.
+### Show the support desk in Discord
 
-The **Close** button is posted inside each new ticket channel. The opener or authorized staff can run `/ticket controls` inside an existing ticket to post a fresh set of buttons. Staff can run `/ticket rename` in the ticket to change its channel name. For example, entering `Server Help` as the name becomes `server-help`.
+1. Deploy the latest GitHub `main`, or upload the complete updated source to Bot-Hosting.net and restart its worker. Set `SYNC_COMMANDS=true` and confirm command sync in the startup logs. If you use `DISCORD_GUILD_ID`, check the server with that ID. The existing database path keeps your tickets and settings, and the new schema is applied on startup.
+2. If this is a new server, run `/ticket setup` with a default ticket category and staff role. Use `/ticket category` to route a specific type to a different category and role.
+3. Run `/ticket panel channel:#support` as a server administrator. Optional `title` and `instructions` fields customize the post. The new post displays a dropdown with four request types. Older panel messages stay usable, and posting a fresh panel displays the dropdown.
+4. Choose a request type from the dropdown to open a private intake form. An administrator can use `/ticket form` with a type and a short question to customize its Details field. Form answers are stored with the ticket and posted inside the ticket channel.
+5. Inside a ticket, **Close** opens a confirmation form with an optional reason. **Claim** assigns authorized staff, **Reopen** restores sending to the opener and guests, and **Transcript** sends a private text attachment. In older ticket channels, use `/ticket controls` to post the latest buttons. Staff can use `/ticket rename` to change the channel name, and `/ticket info` shows status, assignment, and intake.
+
+Closing keeps the conversation visible to the opener and guests while freezing their ability to send messages. The bot posts a close notice and attempts a DM. A transcript exports up to 2,000 messages or 7 MiB. The button and slash command deliver it privately in Discord, and the prefix command delivers it by DM.
 
 The embed modal accepts title, description, and hex color. Use its optional JSON field to provide author, footer, thumbnail, main image, timestamp, and fields. You can also attach a UTF-8 JSON file to `/embed create` or `/embed edit` to supply the entire definition. An example definition follows.
 

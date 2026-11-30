@@ -9,6 +9,13 @@ from typing import Literal
 import discord
 from discord.ext import commands
 
+from cogs.ticket_views import (
+    KINDS,
+    LegacyTicketPanel,
+    TicketControls,
+    TicketIntake,
+    TicketPanel,
+)
 from utils.audit import describe, publish
 from utils.checks import (
     UserError,
@@ -18,16 +25,10 @@ from utils.checks import (
     require_permissions,
     require_role,
 )
-from utils.ui import SafeView, card, interaction_reply, respond, safe_text
+from utils.ui import card, respond, safe_text
 
 log = logging.getLogger(__name__)
 Kind = Literal["general", "complaint", "staff", "prize"]
-KINDS = {
-    "general": "General Help",
-    "complaint": "File a Complaint",
-    "staff": "Apply for Staff",
-    "prize": "Claim Winning Prize",
-}
 CHANNEL_PERMS = (
     "view_channel",
     "send_messages",
@@ -68,76 +69,22 @@ async def ticket_event(conn, ticket_id, actor_id, action, details=""):
     )
 
 
-class TicketPanel(SafeView):
-    def __init__(self, cog):
-        super().__init__(timeout=None)
-        self.cog = cog
-        for kind, label in KINDS.items():
-            button = discord.ui.Button(
-                label=label,
-                style=discord.ButtonStyle.primary,
-                custom_id=f"cosmic:ticket:new:{kind}",
-            )
-            button.callback = self.callback_for(kind)
-            self.add_item(button)
-
-    def callback_for(self, kind):
-        async def clicked(interaction):
-            guild, member = self.cog.component_member(interaction)
-            await interaction.response.defer(ephemeral=True, thinking=True)
-            message = await self.cog.open_ticket(guild, member, kind)
-            await interaction_reply(interaction, message)
-
-        return clicked
-
-
-class TicketControls(SafeView):
-    def __init__(self, cog):
-        super().__init__(timeout=None)
-        self.cog = cog
-
-    @discord.ui.button(
-        label="Close", style=discord.ButtonStyle.danger, custom_id="cosmic:ticket:close"
-    )
-    async def close_ticket(self, interaction, _):
-        await self.handle(interaction, "close")
-
-    @discord.ui.button(
-        label="Claim",
-        style=discord.ButtonStyle.primary,
-        custom_id="cosmic:ticket:claim",
-    )
-    async def claim_ticket(self, interaction, _):
-        await self.handle(interaction, "claim")
-
-    @discord.ui.button(
-        label="Reopen",
-        style=discord.ButtonStyle.secondary,
-        custom_id="cosmic:ticket:reopen",
-    )
-    async def reopen_ticket(self, interaction, _):
-        await self.handle(interaction, "reopen")
-
-    async def handle(self, interaction, action):
-        guild, member = self.cog.component_member(interaction)
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        result = await self.cog.update(guild, member, interaction.channel, action)
-        await interaction_reply(interaction, result)
-
-
 class Tickets(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self._locks = {}
         self.panel = TicketPanel(self)
+        self.legacy_panel = LegacyTicketPanel(self)
         self.controls = TicketControls(self)
 
     async def cog_load(self):
         self.bot.add_view(self.panel)
+        self.bot.add_view(self.legacy_panel)
         self.bot.add_view(self.controls)
 
     async def cog_unload(self):
         self.panel.stop()
+        self.legacy_panel.stop()
         self.controls.stop()
 
     def component_member(self, interaction):
@@ -260,9 +207,16 @@ class Tickets(commands.Cog):
 
     @ticket.command(
         name="panel",
-        description="Post persistent ticket creation buttons in a text channel.",
+        description="Post a customizable support dropdown in a text channel.",
     )
-    async def post_panel(self, ctx, channel: discord.TextChannel):
+    async def post_panel(
+        self,
+        ctx,
+        channel: discord.TextChannel,
+        title: str = "Cosmic Support Desk",
+        *,
+        instructions: str = "Choose a category and tell us what you need. Your request opens a private support channel.",
+    ):
         guild, _, _ = await require(
             ctx,
             ("administrator",),
@@ -274,22 +228,71 @@ class Tickets(commands.Cog):
             (guild.id,),
         ):
             raise UserError("Run `ticket setup` before posting a panel.")
+        if (
+            not 1 <= len(title.strip()) <= 100
+            or not 1 <= len(instructions.strip()) <= 750
+        ):
+            raise UserError(
+                "Use a title of 1–100 characters and instructions of 1–750 characters."
+            )
         await ctx.defer(ephemeral=True)
         await channel.send(
-            embed=card("Open a private ticket", "Choose what you need help with."),
+            embed=card(title.strip(), instructions.strip()),
             view=self.panel,
         )
         await respond(ctx, f"Posted the ticket panel in {channel.mention}.")
 
     @ticket.command(
+        name="form",
+        description="Set the details question for a ticket type, or omit it to reset.",
+    )
+    async def form(self, ctx, kind: Kind, *, prompt: str | None = None):
+        guild, _, _ = await require(ctx, ("administrator",))
+        db = self.bot.db
+        if prompt is None:
+            await db.execute(
+                "DELETE FROM ticket_forms WHERE guild_id=? AND kind=?", (guild.id, kind)
+            )
+            await respond(ctx, f"Restored the default question for **{KINDS[kind]}**.")
+            return
+        prompt = " ".join(prompt.split())
+        if not 1 <= len(prompt) <= 45:
+            raise UserError("Use a question of 1–45 characters.")
+        await db.execute(
+            "INSERT INTO ticket_forms (guild_id, kind, prompt) VALUES (?, ?, ?) "
+            "ON CONFLICT(guild_id, kind) DO UPDATE SET prompt=excluded.prompt",
+            (guild.id, kind, prompt),
+        )
+        await respond(ctx, f"Updated the **{KINDS[kind]}** intake question.")
+
+    @ticket.command(
         name="create", description="Open a private ticket of the selected type."
     )
     async def create(self, ctx, kind: Kind):
+        if ctx.interaction:
+            await self.begin_ticket(ctx.interaction, kind)
+            return
         guild, actor, _ = await require(ctx)
-        await ctx.defer(ephemeral=True)
         await respond(ctx, await self.open_ticket(guild, actor, kind))
 
-    async def open_ticket(self, guild, opener, kind):
+    async def begin_ticket(self, interaction, kind):
+        guild, _ = self.component_member(interaction)
+        if kind not in KINDS:
+            raise UserError("This ticket type is unavailable.")
+        db = self.bot.db
+        if not await db.fetchone(
+            "SELECT 1 FROM ticket_settings WHERE guild_id = ? AND kind = ''",
+            (guild.id,),
+        ):
+            raise UserError("An administrator needs to run `ticket setup` first.")
+        form = await db.fetchone(
+            "SELECT prompt FROM ticket_forms WHERE guild_id=? AND kind=?",
+            (guild.id, kind),
+        )
+        prompt = form["prompt"] if form else "What do you need help with?"
+        await interaction.response.send_modal(TicketIntake(self, kind, prompt))
+
+    async def open_ticket(self, guild, opener, kind, *, subject=None, details=None):
         if kind not in KINDS or guild.me is None:
             raise UserError("This ticket type is unavailable.")
         db = self.bot.db
@@ -343,9 +346,17 @@ class Tickets(commands.Cog):
             try:
                 async with db.transaction() as conn:
                     async with conn.execute(
-                        "INSERT INTO tickets (guild_id, channel_id, opener_id, kind, staff_role_id, status) "
-                        "VALUES (?, ?, ?, ?, ?, 'open')",
-                        (guild.id, channel.id, opener.id, kind, staff.id),
+                        "INSERT INTO tickets (guild_id, channel_id, opener_id, kind, staff_role_id, status, subject, intake_details) "
+                        "VALUES (?, ?, ?, ?, ?, 'open', ?, ?)",
+                        (
+                            guild.id,
+                            channel.id,
+                            opener.id,
+                            kind,
+                            staff.id,
+                            subject,
+                            details,
+                        ),
                     ) as cursor:
                         ticket_id = cursor.lastrowid
                     await ticket_event(conn, ticket_id, opener.id, "create", kind)
@@ -360,12 +371,17 @@ class Tickets(commands.Cog):
                     )
                 raise
             message = f"Created {channel.mention}. The Close button is in the ticket."
-            try:
-                await self.send_controls(
-                    channel,
-                    f"**{KINDS[kind]} · Ticket #{ticket_id}**\n"
-                    f"Opened by {opener.mention}. Describe what you need help with.",
+            intro = (
+                f"**{KINDS[kind]} · Ticket #{ticket_id}**\nOpened by {opener.mention}."
+            )
+            if subject and details:
+                intro += (
+                    f"\n\n**{safe_text(subject, 160)}**\n{safe_text(details, 1400)}"
                 )
+            else:
+                intro += " Describe what you need help with."
+            try:
+                await self.send_controls(channel, intro)
             except discord.HTTPException:
                 log.exception(
                     "Could not post controls for ticket %s in channel %s.",
@@ -442,7 +458,8 @@ class Tickets(commands.Cog):
         await self.command_update(ctx, "close", reason=reason)
 
     @ticket.command(
-        name="controls", description="Post the Close, Claim, and Reopen buttons here."
+        name="controls",
+        description="Post the Close, Claim, Reopen, and Transcript buttons here.",
     )
     async def post_controls(self, ctx):
         guild, actor, me = await require(ctx)
@@ -452,6 +469,24 @@ class Tickets(commands.Cog):
         require_permissions(me, ("view_channel", "send_messages"), channel)
         await self.send_controls(channel, f"**Ticket #{row['id']} controls**")
         await respond(ctx, "Posted the ticket controls in this channel.")
+
+    @ticket.command(
+        name="info",
+        description="Show this ticket's status, assigned staff, and intake.",
+    )
+    async def info(self, ctx):
+        guild, actor, _ = await require(ctx)
+        row = await self.current_ticket(guild, actor, ctx.channel)
+        assignee = f"<@{row['claimed_by']}>" if row["claimed_by"] else "Unclaimed"
+        text = (
+            f"**Category** {KINDS[row['kind']]}\n"
+            f"**Status** {row['status'].capitalize()}\n"
+            f"**Opened by** <@{row['opener_id']}>\n"
+            f"**Assigned to** {assignee}"
+        )
+        if row["subject"] and row["intake_details"]:
+            text += f"\n\n**{safe_text(row['subject'], 160)}**\n{safe_text(row['intake_details'], 1400)}"
+        await respond(ctx, text)
 
     @ticket.command(
         name="rename", description="Rename this ticket channel as ticket staff."
@@ -699,27 +734,37 @@ class Tickets(commands.Cog):
         name="transcript", description="Export a ticket transcript privately."
     )
     async def transcript(self, ctx):
-        guild, actor, me = await require(ctx)
-        row = await self.current_ticket(guild, actor, ctx.channel)
-        require_permissions(me, ("view_channel", "read_message_history"), ctx.channel)
+        guild, actor, _ = await require(ctx)
         await ctx.defer(ephemeral=True)
-        output, count, capped = await self.build_transcript(ctx.channel, row)
-        attachment = discord.File(output, filename=f"ticket-{row['id']}.txt")
-        message = f"Transcript contains {count} message(s)." + (
-            " The transcript limit was reached." if capped else ""
-        )
-        if ctx.interaction:
-            await respond(ctx, message, file=attachment)
-        else:
+
+        async def send(message, *, file):
+            if ctx.interaction:
+                await respond(ctx, message, file=file)
+                return
             try:
-                await actor.send(message, file=attachment)
+                await actor.send(message, file=file)
             except discord.Forbidden as error:
                 raise UserError(
                     "I could not DM the transcript. Try the slash command for a private response."
                 ) from error
             await respond(ctx, "Transcript sent by DM.")
-        async with self.bot.db.transaction() as conn:
-            await ticket_event(conn, row["id"], actor.id, "transcript", str(count))
+
+        await self.deliver_transcript(guild, actor, ctx.channel, send)
+
+    async def deliver_transcript(self, guild, actor, channel, send):
+        row = await self.current_ticket(guild, actor, channel)
+        require_permissions(guild.me, ("view_channel", "read_message_history"), channel)
+        output, count, capped = await self.build_transcript(channel, row)
+        attachment = discord.File(output, filename=f"ticket-{row['id']}.txt")
+        message = f"Transcript contains {count} message(s)." + (
+            " The transcript limit was reached." if capped else ""
+        )
+        try:
+            await send(message, file=attachment)
+        finally:
+            attachment.close()
+            output.close()
+        await ticket_event(self.bot.db, row["id"], actor.id, "transcript", str(count))
 
     def format_message(self, message):
         timestamp = message.created_at.astimezone(self.bot.settings.timezone).isoformat(
