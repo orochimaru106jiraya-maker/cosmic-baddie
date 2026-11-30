@@ -3,6 +3,7 @@
 import asyncio
 import io
 import logging
+import re
 from typing import Literal
 
 import discord
@@ -51,6 +52,15 @@ def access(opened: bool) -> discord.PermissionOverwrite:
     )
 
 
+def ticket_channel_name(name: str) -> str:
+    name = "-".join(name.lower().split())
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,99}", name):
+        raise UserError(
+            "Use 1–100 letters, numbers, hyphens, or underscores. Start with a letter or number."
+        )
+    return name
+
+
 async def ticket_event(conn, ticket_id, actor_id, action, details=""):
     await conn.execute(
         "INSERT INTO ticket_events (ticket_id, actor_id, action, details) VALUES (?, ?, ?, ?)",
@@ -75,8 +85,8 @@ class TicketPanel(SafeView):
         async def clicked(interaction):
             guild, member = self.cog.component_member(interaction)
             await interaction.response.defer(ephemeral=True, thinking=True)
-            channel = await self.cog.open_ticket(guild, member, kind)
-            await interaction_reply(interaction, f"Created {channel.mention}.")
+            message = await self.cog.open_ticket(guild, member, kind)
+            await interaction_reply(interaction, message)
 
         return clicked
 
@@ -277,8 +287,7 @@ class Tickets(commands.Cog):
     async def create(self, ctx, kind: Kind):
         guild, actor, _ = await require(ctx)
         await ctx.defer(ephemeral=True)
-        channel = await self.open_ticket(guild, actor, kind)
-        await respond(ctx, f"Created {channel.mention}.")
+        await respond(ctx, await self.open_ticket(guild, actor, kind))
 
     async def open_ticket(self, guild, opener, kind):
         if kind not in KINDS or guild.me is None:
@@ -350,19 +359,23 @@ class Tickets(commands.Cog):
                         "Could not remove incomplete ticket channel %s", channel.id
                     )
                 raise
+            message = f"Created {channel.mention}. The Close button is in the ticket."
             try:
-                await channel.send(
-                    embed=card(
-                        KINDS[kind],
-                        f"Ticket #{ticket_id} · Opened by {opener.mention}.\nDescribe what you need help with.",
-                    ),
-                    view=self.controls,
-                    allowed_mentions=discord.AllowedMentions.none(),
+                await self.send_controls(
+                    channel,
+                    f"**{KINDS[kind]} · Ticket #{ticket_id}**\n"
+                    f"Opened by {opener.mention}. Describe what you need help with.",
                 )
             except discord.HTTPException:
                 log.exception(
-                    "Ticket %s was created, but buttons could not be posted. Ticket commands are available.",
+                    "Could not post controls for ticket %s in channel %s.",
                     ticket_id,
+                    channel.id,
+                )
+                message = (
+                    f"Created {channel.mention}. I couldn't post the buttons there. "
+                    "Use `/ticket close` in the ticket, or run `/ticket controls` "
+                    "there to retry posting them."
                 )
         await publish(
             db,
@@ -373,7 +386,14 @@ class Tickets(commands.Cog):
                 opener, channel.id, details=f"Ticket #{ticket_id} · {KINDS[kind]}"
             ),
         )
-        return channel
+        return message
+
+    async def send_controls(self, channel, message):
+        await channel.send(
+            message,
+            view=self.controls,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     async def find_open_channel(self, guild, opener_id):
         db = self.bot.db
@@ -421,6 +441,24 @@ class Tickets(commands.Cog):
     async def close(self, ctx, *, reason: str = "No reason provided"):
         await self.command_update(ctx, "close", reason=reason)
 
+    @ticket.command(
+        name="controls", description="Post the Close, Claim, and Reopen buttons here."
+    )
+    async def post_controls(self, ctx):
+        guild, actor, me = await require(ctx)
+        await ctx.defer(ephemeral=True)
+        channel = ctx.channel
+        row = await self.current_ticket(guild, actor, channel)
+        require_permissions(me, ("view_channel", "send_messages"), channel)
+        await self.send_controls(channel, f"**Ticket #{row['id']} controls**")
+        await respond(ctx, "Posted the ticket controls in this channel.")
+
+    @ticket.command(
+        name="rename", description="Rename this ticket channel as ticket staff."
+    )
+    async def rename(self, ctx, *, name: str):
+        await self.command_update(ctx, "rename", name=ticket_channel_name(name))
+
     @ticket.command(name="reopen", description="Reopen a closed ticket.")
     async def reopen(self, ctx):
         await self.command_update(ctx, "reopen")
@@ -447,20 +485,26 @@ class Tickets(commands.Cog):
         result = await self.update(guild, actor, ctx.channel, action, **kwargs)
         await respond(ctx, result)
 
-    async def update(self, guild, actor, channel, action, *, member=None, reason=""):
+    async def update(
+        self, guild, actor, channel, action, *, member=None, reason="", name=None
+    ):
         db = self.bot.db
         if not isinstance(channel, discord.TextChannel):
             raise UserError("Use this action in a ticket text channel.")
         async with self.lock_for(guild.id):
             actor = guild.get_member(actor.id) or actor
             row = await self.current_ticket(
-                guild, actor, channel, staff_only=action in {"claim", "add", "remove"}
+                guild,
+                actor,
+                channel,
+                staff_only=action in {"claim", "add", "remove", "rename"},
             )
             channel = await guild.fetch_channel(channel.id)
             if not channel.permissions_for(actor).view_channel:
                 raise UserError("You no longer have access to this ticket.")
             keys = (row["id"],)
             opened = row["status"] == "open"
+            details = f"Ticket #{row['id']}"
             if action in {"close", "reopen"}:
                 if opened == (action == "reopen"):
                     raise UserError(f"This ticket is already {row['status']}.")
@@ -490,6 +534,16 @@ class Tickets(commands.Cog):
                         "UPDATE tickets SET claimed_by=? WHERE id=?", (actor.id, *keys)
                     )
                     await ticket_event(conn, row["id"], actor.id, "claim")
+            elif action == "rename":
+                if name == channel.name:
+                    return f"That ticket is already named **{safe_text(name)}**."
+                require_permissions(guild.me, ("manage_channels",), channel)
+                change = f"{channel.name} → {name}"
+                await channel.edit(
+                    name=name, reason=audit_reason(actor, "Rename ticket")
+                )
+                await ticket_event(db, row["id"], actor.id, "rename", change)
+                details = f"{details} · {change}"
             else:
                 if action == "add" and not opened:
                     raise UserError("Reopen this ticket before adding guests.")
@@ -501,7 +555,7 @@ class Tickets(commands.Cog):
             guild,
             "tickets",
             f"Ticket {action}",
-            describe(actor, channel.id, reason, f"Ticket #{row['id']}"),
+            describe(actor, channel.id, reason, details),
         )
         if action == "close":
             try:
@@ -519,6 +573,7 @@ class Tickets(commands.Cog):
         return {
             "reopen": "Ticket reopened.",
             "claim": f"Ticket claimed by user `{actor.id}`.",
+            "rename": f"Renamed this ticket to {channel.mention}.",
             "add": "Guest access added.",
             "remove": "The guest's explicit access was removed.",
         }[action]

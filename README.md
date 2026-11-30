@@ -60,7 +60,7 @@ Use the same command names with `!` for prefix commands. Quote prefix arguments 
 | Moderation | `/ban`, `/unban`, `/kick`, `/timeout`, `/untimeout`, `/warn`, `/warnings`, `/clearwarnings`, `/lock`, `/unlock`, `/slowmode` |
 | Purge | `/purge all`, `/purge user`, `/purge bots`, `/purge links`, `/purge embeds`, `/purge attachments`. Use `!purge <amount>` for the unfiltered prefix version. |
 | Auto roles | `/autorole set`, `/autorole remove`, `/autorole list`, `/autorole toggle`, `/autorole status` |
-| Tickets | `/ticket setup`, `/ticket category`, `/ticket panel`, `/ticket create`, `/ticket close`, `/ticket add`, `/ticket remove`, `/ticket claim`, `/ticket reopen`, `/ticket transcript`, `/ticket settings` |
+| Tickets | `/ticket setup`, `/ticket category`, `/ticket panel`, `/ticket create`, `/ticket close`, `/ticket controls`, `/ticket rename`, `/ticket add`, `/ticket remove`, `/ticket claim`, `/ticket reopen`, `/ticket transcript`, `/ticket settings` |
 | Embeds | `/embed create`, `/embed edit`, `/embed send`, `/embed preview` |
 | Roles | `/role create`, `/role delete`, `/role add`, `/role remove`, `/role rename`, `/role color`, `/role info`, `/role list`, `/role position` |
 | Permissions | `/permissions view`, `/permissions edit`, `/permissions preset`, `/permissions presets`, `/permissions apply`, `/permissions compare`, `/permissions dangerous` |
@@ -73,6 +73,8 @@ The unqualified prefix commands `!autorole` and `!automation` display status. Fo
 Purge scans up to 100 messages immediately before the request. It uses bulk deletes for eligible messages and individual deletes for older ones. Channel locking saves and restores the `@everyone` Send Messages override. Existing role and member overrides and Discord Administrator can still allow some users to send.
 
 Tickets use the configured staff role and explicit per-channel access. Closing freezes sending for the opener and guests and keeps the conversation available for review. The bot posts a close notice and attempts a DM. A transcript exports the latest 2,000 messages or 7 MiB, whichever comes first. Direct changes to Discord ticket permissions should be made with care, as they affect who can view the conversation.
+
+The **Close** button is posted inside each new ticket channel. The opener or authorized staff can run `/ticket controls` inside an existing ticket to post a fresh set of buttons. Staff can run `/ticket rename` in the ticket to change its channel name. For example, entering `Server Help` as the name becomes `server-help`.
 
 The embed modal accepts title, description, and hex color. Use its optional JSON field to provide author, footer, thumbnail, main image, timestamp, and fields. You can also attach a UTF-8 JSON file to `/embed create` or `/embed edit` to supply the entire definition. An example definition follows.
 

@@ -42,7 +42,8 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
                 for command in bot.tree.walk_commands()
                 if not isinstance(command, app_commands.Group)
             }
-            self.assertEqual(len(slash), 65)
+            self.assertEqual(len(slash), 67)
+            self.assertTrue({"ticket rename", "ticket controls"} <= slash & prefix)
             self.assertEqual(
                 prefix - slash,
                 {
@@ -66,6 +67,7 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
                 for view in bot.persistent_views
                 for item in view.children
             }
+            self.assertIn("cosmic:ticket:close", ids)
             self.assertIn("cosmic:ticket:reopen", ids)
             self.assertIn("cosmic:ticket:new:complaint", ids)
             payload = [command.to_dict(bot.tree) for command in bot.tree.get_commands()]
@@ -160,6 +162,134 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             (await self.db.fetchone("SELECT action FROM ticket_events"))[0], "close"
+        )
+
+    def ticket_context(self):
+        guild = SimpleNamespace(id=1, name="Test")
+        bot_member = Mock(spec=discord.Member, guild=guild, id=10)
+        bot_member.guild_permissions = discord.Permissions.all()
+        opener = Mock(spec=discord.Member, id=3, guild=guild)
+        opener.guild_permissions = discord.Permissions.none()
+        opener.mention = "<@3>"
+        opener.roles = []
+        opener.send = AsyncMock()
+        staff_role = Mock(spec=discord.Role, id=4)
+        staff_role.is_default.return_value = False
+        guild.me = bot_member
+        guild.default_role = discord.Object(id=guild.id)
+        guild.get_member = lambda user_id: opener if user_id == opener.id else None
+        guild.get_role = lambda role_id: (
+            staff_role if role_id == staff_role.id else None
+        )
+        channel = Mock(spec=discord.TextChannel, id=2, guild=guild)
+        channel.name = "ticket-general-3"
+        channel.mention = "<#2>"
+        channel.permissions_for.return_value = discord.Permissions.all()
+        channel.overwrites = {
+            discord.Object(id=opener.id, type=discord.Member): access(True)
+        }
+        channel.edit = AsyncMock()
+        channel.send = AsyncMock()
+        category = Mock(spec=discord.CategoryChannel, id=5, guild=guild)
+        category.permissions_for.return_value = discord.Permissions.all()
+        guild.get_channel = lambda channel_id: (
+            category if channel_id == category.id else channel
+        )
+        guild.fetch_channel = AsyncMock(return_value=channel)
+        guild.create_text_channel = AsyncMock(return_value=channel)
+        bot = SimpleNamespace(db=self.db, can_dispatch=lambda: True)
+        ctx = SimpleNamespace(
+            bot=bot,
+            guild=guild,
+            author=opener,
+            channel=channel,
+            interaction=None,
+            defer=AsyncMock(),
+            send=AsyncMock(),
+        )
+        return Tickets(bot), ctx, staff_role
+
+    async def test_ticket_create_posts_visible_close_button(self):
+        cog, ctx, _ = self.ticket_context()
+        await self.db.execute(
+            "INSERT INTO ticket_settings (guild_id, kind, category_id, staff_role_id) VALUES (1, '', 5, 4)"
+        )
+        await Tickets.create.callback(cog, ctx, "general")
+        post = ctx.channel.send.await_args
+        self.assertIn("General Help", post.args[0])
+        self.assertNotIn("embed", post.kwargs)
+        view = post.kwargs["view"]
+        self.assertTrue(view.is_persistent())
+        self.assertIn("Close", [button.label for button in view.children])
+        self.assertIn("The Close button is in the ticket", ctx.send.await_args.args[0])
+
+    async def test_ticket_create_reports_failed_controls_and_keeps_ticket(self):
+        cog, ctx, _ = self.ticket_context()
+        await self.db.execute(
+            "INSERT INTO ticket_settings (guild_id, kind, category_id, staff_role_id) VALUES (1, '', 5, 4)"
+        )
+        ctx.channel.send.side_effect = discord.Forbidden(
+            SimpleNamespace(status=403, reason="Forbidden"), "Missing Permissions"
+        )
+        with self.assertLogs("cogs.tickets", level="ERROR"):
+            result = await cog.open_ticket(ctx.guild, ctx.author, "general")
+        self.assertIn("/ticket controls", result)
+        self.assertIn("/ticket close", result)
+        self.assertEqual(
+            (await self.db.fetchone("SELECT status FROM tickets WHERE channel_id=2"))[
+                0
+            ],
+            "open",
+        )
+
+    async def test_reposted_close_button_closes_an_existing_ticket(self):
+        cog, ctx, _ = self.ticket_context()
+        await self.db.execute(
+            "INSERT INTO tickets (guild_id,channel_id,opener_id,kind,staff_role_id,status) VALUES (1,2,3,'general',4,'open')"
+        )
+        await Tickets.post_controls.callback(cog, ctx)
+        view = ctx.channel.send.await_args.kwargs["view"]
+        close = next(button for button in view.children if button.label == "Close")
+        interaction = SimpleNamespace(
+            guild=ctx.guild,
+            user=ctx.author,
+            channel=ctx.channel,
+            response=SimpleNamespace(defer=AsyncMock(), is_done=lambda: True),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        await close.callback(interaction)
+        self.assertIn("Ticket closed", interaction.followup.send.await_args.args[0])
+        self.assertEqual(
+            (await self.db.fetchone("SELECT status FROM tickets WHERE channel_id=2"))[
+                0
+            ],
+            "closed",
+        )
+        ctx.author.send.assert_awaited_once()
+
+    async def test_ticket_rename_checks_staff_and_records_change(self):
+        cog, ctx, role = self.ticket_context()
+        await self.db.execute(
+            "INSERT INTO tickets (guild_id,channel_id,opener_id,kind,staff_role_id,status) VALUES (1,2,3,'general',4,'open')"
+        )
+        with self.assertRaisesRegex(UserError, "authorized ticket staff"):
+            await Tickets.rename.callback(cog, ctx, name="Server Help")
+        ctx.channel.edit.assert_not_awaited()
+
+        ctx.author.roles = [role]
+        with self.assertRaisesRegex(UserError, "letters"):
+            await Tickets.rename.callback(cog, ctx, name="###")
+        ctx.channel.edit.assert_not_awaited()
+
+        await Tickets.rename.callback(cog, ctx, name="  Server Help  ")
+        self.assertEqual(ctx.channel.edit.await_args.kwargs["name"], "server-help")
+        self.assertEqual(
+            (
+                await self.db.fetchone(
+                    "SELECT details FROM ticket_events WHERE action='rename'"
+                )
+            )[0],
+            "ticket-general-3 → server-help",
         )
 
     async def test_automation_routing_and_pause(self):
